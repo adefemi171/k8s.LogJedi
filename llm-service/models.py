@@ -77,6 +77,15 @@ class K8sPatchAction(BaseModel):
     patch: dict[str, Any] = Field(default_factory=dict)
 
 
+class UsageInfo(BaseModel):
+    """Approximate prompt/response token and cost usage metadata."""
+
+    prompt_chars: int = 0
+    response_chars: int = 0
+    estimated_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+
 class AnalyzeResponse(BaseModel):
     """Response body from POST /analyze."""
 
@@ -84,6 +93,10 @@ class AnalyzeResponse(BaseModel):
     root_cause: str = ""
     recommendation: str = Field(..., description="Natural language remediation")
     action: Optional[K8sPatchAction] = None
+    analysis_id: Optional[str] = Field(
+        default=None, description="Server-generated ID correlating this analysis with reports"
+    )
+    usage: Optional[UsageInfo] = Field(default=None, description="Approximate usage accounting for this analysis")
 
 
 class ReportOutcomeRequest(BaseModel):
@@ -93,3 +106,4 @@ class ReportOutcomeRequest(BaseModel):
     resource_name: str = Field(..., description="Name of the resource")
     namespace: str = Field(..., description="Namespace")
     outcome: str = Field(default="applied", description="e.g. applied")
+    analysis_id: Optional[str] = Field(default=None, description="ID returned by /analyze; preferred match key")
