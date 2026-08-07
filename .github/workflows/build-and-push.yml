@@ -70,7 +70,7 @@ jobs:
         run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Build and push operator
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./operator
           file: ./operator/Dockerfile
@@ -83,7 +83,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=logjedi-operator
 
       - name: Build and push LLM service
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./llm-service
           file: ./llm-service/Dockerfile
