@@ -1,4 +1,4 @@
-# {{- if .Values.llmService.enabled }}
+{{- if .Values.llmService.enabled }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -23,7 +23,7 @@ metadata:
     app.kubernetes.io/name: llm-service
     app.kubernetes.io/instance: "{{ .Release.Name }}"
 spec:
-  replicas: "{{ .Values.llmService.replicaCount }}"
+  replicas: {{ .Values.llmService.replicaCount }}
   selector:
     matchLabels:
       app: llm-service
@@ -34,27 +34,59 @@ spec:
         app.kubernetes.io/name: llm-service
         app.kubernetes.io/instance: "{{ .Release.Name }}"
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: {{ .Values.llmService.seccompProfile | default "RuntimeDefault" | quote }}
       containers:
         - name: llm-service
           image: "{{ .Values.llmService.image.repository }}:{{ .Values.llmService.image.tag }}"
           imagePullPolicy: "{{ .Values.llmService.image.pullPolicy }}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8000
-          resources: {{ toJson .Values.llmService.resources }}
+          resources:
+            {{- toYaml .Values.llmService.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
           env:
+            - name: HOME
+              value: "/tmp"
+            - name: XDG_CACHE_HOME
+              value: "/tmp"
             - name: LLM_PROVIDER
               value: "{{ .Values.llmService.provider }}"
-            # {{- if .Values.llmService.existingSecret }}
+            {{- if .Values.llmService.corsAllowOrigins }}
+            - name: CORS_ALLOW_ORIGINS
+              value: {{ .Values.llmService.corsAllowOrigins | quote }}
+            {{- end }}
+            - name: LLM_SERVICE_AUTH_HEADER
+              valueFrom:
+                secretKeyRef:
+                  name: logjedi-operator-secrets
+                  key: LLM_SERVICE_AUTH_HEADER
+                  optional: true
+            {{- if .Values.llmService.existingSecret }}
             - name: LLM_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: "{{ .Values.llmService.existingSecret }}"
                   key: "{{ .Values.llmService.existingSecretKey }}"
-            # {{- else if .Values.llmService.createSecret }}
+                  optional: true
+            {{- else if .Values.llmService.createSecret }}
             - name: LLM_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: logjedi-llm-openai
                   key: LLM_API_KEY
-            # {{- end }}
-# {{- end }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

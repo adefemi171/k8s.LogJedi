@@ -1,87 +1,103 @@
 # k8s LogJedi Runbook
 
-k8s LogJedi is an AI-native Kubernetes sidekick that watches your pods, reads the logs, and turns failures into clear fixes—before they become outages. This runbook gives short procedures for common operational issues. See also [README.md](README.md) and [ROADMAP.md](ROADMAP.md).
+Short procedures for common operational issues. See also [README.md](README.md) and [ROADMAP.md](ROADMAP.md).
 
 ---
 
 ## Operator not reconciling
 
-**Symptoms:** Failed workloads (e.g. CrashLoopBackOff) are not triggering analysis; no logs from the operator about "LLM analysis received".
+**Symptoms:** Failed workloads do not trigger analysis; no “LLM analysis received” in operator logs.
 
 **Checks:**
 
-1. **Operator running:** `kubectl -n logjedi get pods -l app=logjedi-operator` — pod should be Running.
-2. **RBAC:** Operator needs get/list on pods, pods/log, events; get/list/patch on deployments, jobs. Check ClusterRole and ClusterRoleBinding: `kubectl get clusterrole logjedi-operator -o yaml`.
-3. **Namespace filter:** If `WATCH_NAMESPACES` or `EXCLUDE_NAMESPACES` is set, the failing resource’s namespace might be excluded. Check ConfigMap `logjedi-operator-config` and env vars.
-4. **Cooldown:** If the same resource was analyzed recently, the operator skips until `ANALYZE_COOLDOWN_MINUTES` has passed. Check operator logs for "RequeueAfter" or wait for cooldown to expire.
-5. **Logs:** `kubectl -n logjedi logs -l app=logjedi-operator --tail=200` and look for errors (e.g. "LLM analyze failed", "list events", "get pod logs").
+1. **Operator running:** `kubectl -n logjedi get pods -l app=logjedi-operator`.
+2. **RBAC:** ClusterRole needs get/list/watch/(patch where needed) on pods, pods/log, events, nodes (optional), deployments, statefulsets, daemonsets, jobs, cronjobs.  
+   `kubectl get clusterrole logjedi-operator -o yaml`
+3. **Namespace filter:** `WATCH_NAMESPACES` / `EXCLUDE_NAMESPACES` in ConfigMap `logjedi-operator-config`. Defaults exclude `logjedi`, `kube-system`, `local-path-storage`, `observability`.
+4. **Cooldown:** Same resource skipped until `ANALYZE_COOLDOWN_MINUTES` elapses.
+5. **Logs:** `kubectl -n logjedi logs -l app=logjedi-operator --tail=200`
 
-**Actions:** Fix RBAC or namespace config; ensure LLM service is reachable (see below); restart operator if needed: `kubectl -n logjedi rollout restart deployment/logjedi-operator`.
+**Actions:** Fix RBAC or namespace config; confirm LLM reachable; `kubectl -n logjedi rollout restart deployment/logjedi-operator`.
 
 ---
 
-## LLM returns no action
+## LLM returns no action / mock-only responses
 
-**Symptoms:** Operator logs "LLM analysis received" but no patch is applied and no notification contains a suggested patch.
+**Symptoms:** Analysis received but no useful patch, or summary still says “Mock analysis…”.
 
 **Checks:**
 
-1. **Mock provider:** With `LLM_PROVIDER=mock`, the LLM service returns a fixed response; for Deployments it includes a sample action. For Pods/Jobs the mock may set `action: null`. So "no action" can be expected for some resources when using mock.
-2. **Real LLM:** If using a real provider, the model might not output a valid structured action (e.g. missing or malformed patch). Check LLM service logs for errors or validation failures.
-3. **APPLY_MODE:** In `manual` mode the operator does not apply; it only notifies. So "no action" in the message might mean the notification payload has an empty patch — check Slack/Teams or the logged `kubectl patch` command.
+1. **Provider:** `kubectl -n logjedi exec deploy/llm-service -- printenv LLM_PROVIDER` — must be `openai` (or other real provider), not `mock`.
+2. **API key Secret:** `kubectl -n logjedi get secret logjedi-llm-openai` when using OpenAI.
+3. **APPLY_MODE:** In `manual`, patches are only suggested (notifications / logs), never applied.
+4. **Mock behavior:** Mock intentionally returns no patch in several cases (safe default).
 
-**Actions:** For mock, this is expected when no patch is returned. For real LLM, improve prompts or add retries/fallback (see ROADMAP). Confirm APPLY_MODE and notification config.
+**Actions:** Set `LLM_PROVIDER` + Secret as in [llm-service/deploy/README.md](llm-service/deploy/README.md). For real models that omit patches, tighten prompts (`SYSTEM_PROMPT_PATH`) or accept manual remediation from `recommendation`.
 
 ---
 
-## Slack / Teams not receiving messages
+## `/analyses` empty despite “LLM analysis received”
 
-**Symptoms:** Operator runs and gets an analysis, but no message appears in Slack or Teams.
+**Symptoms:** Operator succeeds, but `GET /analyses` returns `[]`.
 
 **Checks:**
 
-1. **Webhook URL:** Ensure `SLACK_WEBHOOK_URL` or `TEAMS_WEBHOOK_URL` is set in the operator ConfigMap/env. `kubectl -n logjedi get configmap logjedi-operator-config -o yaml`.
-2. **APPLY_MODE:** Notifications are sent in `manual` mode, or in `auto` mode after applying (if notifiers are configured). In `auto` with no notifiers, only audit logs are written.
-3. **Errors in logs:** Look for "send notification failed" in operator logs. That usually means the webhook returned non-2xx or network error.
-4. **Webhook validity:** Test the webhook manually (e.g. `curl -X POST -H 'Content-Type: application/json' -d '{"text":"test"}' <SLACK_WEBHOOK_URL>`). For Teams, ensure the URL is an incoming webhook URL.
+1. Hitting the **current** LLM pod (restart clears in-memory store).
+2. LLM logs for `can't start new thread` or background-task errors (fixed by persisting analyses synchronously; rebuild/redeploy if on an old image).
+3. Auth: if `LLM_SERVICE_AUTH_HEADER` is set, pass the same `Authorization` header on `curl` / console.
 
-**Actions:** Fix or rotate webhook URLs; confirm ConfigMap is mounted and env is set; restart operator after changing config.
+**Actions:** Redeploy a current `logjedi-llm-service` image; port-forward again; trigger a new failure after cooldown.
 
 ---
 
-## LLM service unreachable
+## Slack / Teams / PagerDuty / Opsgenie not receiving messages
 
-**Symptoms:** Operator logs "LLM analyze failed" with connection refused, timeout, or 5xx.
+**Symptoms:** Analysis runs, no chat/page.
 
 **Checks:**
 
-1. **Service and pod:** `kubectl -n logjedi get svc llm-service` and `kubectl -n logjedi get pods -l app=llm-service`. Pod should be Running; service should target the pod.
-2. **URL:** Operator must use in-cluster URL when both run in the same cluster, e.g. `http://llm-service.logjedi.svc.cluster.local:8000`. Check `LLM_SERVICE_URL` in operator deployment.
-3. **Network policy:** If cluster uses network policies, allow traffic from operator pod(s) to LLM service on port 8000.
-4. **Health:** From a pod in the cluster, `curl http://llm-service.logjedi.svc.cluster.local:8000/health`. Should return `{"status":"ok"}`.
+1. Values live in Secret **`logjedi-operator-secrets`**, not the ConfigMap:  
+   `kubectl -n logjedi get secret logjedi-operator-secrets -o yaml` (decode as needed).
+2. **APPLY_MODE:** Notifiers run in `manual`, and optionally after apply in `auto` when configured.
+3. Operator logs for notification errors.
+4. Webhook validity with a manual `curl` test.
 
-**Actions:** Fix service/deployment; correct LLM_SERVICE_URL; relax or add network policy; ensure LLM service has resources and is not OOMKilled (check `kubectl describe pod`).
+**Actions:** Fix Secret keys; restart operator after changes.
+
+---
+
+## LLM service unreachable or CrashLoop
+
+**Symptoms:** Operator “LLM analyze failed”; LLM pod not Ready.
+
+**Checks:**
+
+1. `kubectl -n logjedi get pods,svc -l app=llm-service`
+2. `LLM_SERVICE_URL` on the operator → `http://llm-service.logjedi.svc.cluster.local:8000`
+3. NetworkPolicy: raw deploy allows operator + same-namespace + port-forward; Helm may be stricter.
+4. Resources / OOM: `kubectl -n logjedi describe pod -l app=llm-service`
+5. **Kind + threads:** If logs show `RuntimeError: can't start new thread`, ensure pod `seccompProfile` is not blocking threads (`Unconfined` in raw `llm-service/deploy` for Kind). Plain `python:3.14` threads work; hardened `RuntimeDefault` on some Kind nodes does not.
+
+**Actions:** Fix service/URL/policy; raise memory; adjust seccomp for the runtime; confirm `/health` via port-forward or in-cluster `wget`/`curl`.
 
 ---
 
 ## Patch apply failed (auto mode)
 
-**Symptoms:** Operator logs "dry-run patch failed" or "apply patch to deployment/job/pod" with an error.
+**Symptoms:** Dry-run or apply errors in operator logs.
 
 **Checks:**
 
-1. **Dry-run:** If `DRY_RUN_BEFORE_APPLY=true`, the first Patch is server-side dry-run. If it fails, the real patch is not applied. Fix the patch (e.g. invalid field or immutable field).
-2. **Scope:** Operator only applies when target namespace/name matches the failed resource and (if set) namespace is in `AUTO_APPLY_NAMESPACES`. Check config.
-3. **Patch content:** LLM may suggest an invalid or immutable change. Check operator logs for the patch size and consider logging a redacted patch for debugging. Inspect the resource: `kubectl get deployment <name> -n <ns> -o yaml`.
+1. `DRY_RUN_BEFORE_APPLY`, `AUTO_APPLY_NAMESPACES`, `ALLOWED_IMAGE_REGISTRIES`, `MAX_REPLICA_DELTA`, `FORBIDDEN_PATCH_ENV_NAMES`.
+2. Target kind/name/namespace must match the failed resource.
+3. Immutable fields or invalid strategic-merge content from the model.
 
-**Actions:** Correct the patch (manually if needed); tighten prompt or allowlist so the LLM does not suggest invalid fields; disable dry-run only if you accept the risk.
+**Actions:** Correct config/policy; apply manually from the suggested patch; keep `APPLY_MODE=manual` until patches look safe.
 
 ---
 
 ## Escalation
 
-If the issue is not covered here:
-
-1. Collect operator and LLM service logs, and (if applicable) a sample of the failing resource and events.
-2. Open an issue in the repo with the runbook section that best matches the symptom and what you’ve already checked.
-3. For security-sensitive issues (e.g. accidental secret exposure), do not paste full specs or logs; describe the scenario and redact.
+1. Collect operator + LLM logs and a redacted sample of the failing resource/events.
+2. Open a GitHub issue referencing the matching runbook section.
+3. For secret exposure, redact; rotate keys (OpenAI, webhooks) if needed.

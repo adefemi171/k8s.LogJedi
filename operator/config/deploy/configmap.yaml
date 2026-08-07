@@ -4,7 +4,8 @@ metadata:
   name: logjedi-operator-config
   namespace: logjedi
 data:
-  APPLY_MODE: "auto"
+  # Safe default: patches are only suggested, never applied. Set to "auto" to explicitly opt in to automatic patching.
+  APPLY_MODE: "manual"
   LOG_BACKEND_TYPE: "kubernetes"
   LOG_TAIL_LINES: "100"
   HISTORICAL_LOG_SINCE_MINUTES: "60"
@@ -16,6 +17,25 @@ data:
   # MAX_NODE_CONTEXT_NODES: "3"    # max unique nodes to include in one request (0 = no cap)
   # Only auto-apply in these namespaces (empty = all). Set to exclude logjedi so we never patch the operator or LLM service.
   AUTO_APPLY_NAMESPACES: "default"
-  # Optional: WATCH_NAMESPACES, EXCLUDE_NAMESPACES (comma-separated)
-  # Optional: MAX_RECENT_LOG_LINES, MAX_HISTORICAL_LOG_LINES (0 = no cap)
-  # Optional: LLM_SERVICE_AUTH_HEADER (e.g. Bearer <token>)
+  # Skip control-plane / infra noise (and LogJedi itself) by default.
+  EXCLUDE_NAMESPACES: "logjedi,kube-system,local-path-storage,observability"
+  # Optional: WATCH_NAMESPACES (comma-separated)
+  # Optional: WATCH_LABELS, EXCLUDE_LABELS (comma-separated key=value selectors)
+  # WATCH_LABELS: "app=my-workload,team=sre"
+  # EXCLUDE_LABELS: "app=logjedi-operator"
+  # Optional: verify rollout health after auto-apply and fail on timeout
+  # VERIFY_AFTER_APPLY: "true"
+  # VERIFY_TIMEOUT: "120s"
+  # Optional: cap how far replicas can drift in one patch
+  # MAX_REPLICA_DELTA: "1"
+  # Optional: block patching env vars with these names
+  # FORBIDDEN_PATCH_ENV_NAMES: "AWS_SECRET_ACCESS_KEY,DB_PASSWORD"
+  # Cap log lines sent to the LLM (0 = no cap)
+  MAX_RECENT_LOG_LINES: "500"
+  MAX_HISTORICAL_LOG_LINES: "500"
+  # Optional: comma-separated allowlist of image registries for applied patches (empty = allow all)
+  # ALLOWED_IMAGE_REGISTRIES: ""
+  # Optional: rate-limit analyze requests per hour (0 = unlimited)
+  # MAX_ANALYZES_PER_HOUR: "0"
+  # Sensitive values (LLM_SERVICE_AUTH_HEADER, webhook URLs, etc.) belong in the
+  # logjedi-operator-secrets Secret — see secret.yaml.

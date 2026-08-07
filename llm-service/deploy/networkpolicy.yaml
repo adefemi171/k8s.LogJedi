@@ -1,0 +1,26 @@
+# Prefer operator-only access; also allow same-namespace clients and host port-forward
+# (kubelet) so local console / e2e curls work after kubectl port-forward.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-service
+  namespace: logjedi
+spec:
+  podSelector:
+    matchLabels:
+      app: llm-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: logjedi-operator
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8000
+    # kubectl port-forward / node access (source is not a labeled pod)
+    - ports:
+        - protocol: TCP
+          port: 8000

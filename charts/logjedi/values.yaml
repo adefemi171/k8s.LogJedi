@@ -22,8 +22,8 @@ operator:
 
 # Operator ConfigMap (env for the operator)
 operatorConfig:
-  # applyMode: auto | manual
-  applyMode: auto
+  # applyMode: auto | manual. Defaults to "manual" (suggest-only); "auto" must be explicitly opted into.
+  applyMode: manual
   # logBackendType: kubernetes | loki | custom_http
   logBackendType: kubernetes
   logBackendURL: ""
@@ -40,11 +40,52 @@ operatorConfig:
   # Comma-separated; only auto-apply in these namespaces (empty = all). Set e.g. "default" to avoid patching logjedi.
   autoApplyNamespaces: "default"
   watchNamespaces: ""
-  excludeNamespaces: ""
-  maxRecentLogLines: "0"
-  maxHistoricalLogLines: "0"
-  # Optional: LLM_SERVICE_AUTH_HEADER (e.g. Bearer <token>)
+  # Skip LogJedi + common Kind/infra namespaces by default
+  excludeNamespaces: "logjedi,kube-system,local-path-storage,observability"
+  watchLabels: ""
+  excludeLabels: ""
+  verifyAfterApply: ""
+  verifyTimeout: ""
+  maxReplicaDelta: ""
+  forbiddenPatchEnvNames: ""
+  # Cap log lines sent to the LLM (0 = no cap)
+  maxRecentLogLines: "500"
+  maxHistoricalLogLines: "500"
+  # Comma-separated allowlist of image registries for applied patches (empty = allow all)
+  allowedImageRegistries: ""
+  # Rate-limit analyze requests per hour (0 = unlimited)
+  maxAnalyzesPerHour: "0"
+
+# Sensitive operator settings. Any non-empty value is rendered into Secret
+# logjedi-operator-secrets, which both the operator and the LLM service reference.
+# Prefer setting these via --set/--set-file or an external secrets manager, not in values files.
+operatorSecrets:
+  # Slack incoming webhook URL for notifications (empty = disabled)
+  slackWebhookUrl: ""
+  # Microsoft Teams incoming webhook URL for notifications (empty = disabled)
+  teamsWebhookUrl: ""
+  # Authorization header value shared by the operator (sent verbatim) and the
+  # LLM service (expected value), e.g. "Bearer <token>"
   llmServiceAuthHeader: ""
+  # Authorization header value for the external log backend (loki / custom_http)
+  logBackendAuthHeader: ""
+  # PagerDuty Events v2 routing key for paging (empty = disabled)
+  pagerdutyRoutingKey: ""
+  # Opsgenie API key for alerting (empty = disabled)
+  opsgenieApiKey: ""
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+rbac:
+  # When true, render namespaced Role/RoleBinding in release namespace instead
+  # of ClusterRole/ClusterRoleBinding. WATCH_NAMESPACES should include this namespace.
+  namespaced: false
 
 # --- LLM Service ---
 llmService:
@@ -56,19 +97,29 @@ llmService:
   replicaCount: 1
   resources:
     requests:
-      memory: "128Mi"
+      memory: "256Mi"
       cpu: "100m"
     limits:
-      memory: "512Mi"
+      memory: "1Gi"
       cpu: "1000m"
-  # LLM provider: mock | openai | bedrock | gemini (for mock, set existingSecret: "" and omit createSecret)
-  provider: openai
-  # Use existing secret for API key (e.g. logjedi-llm-openai). Create with: kubectl create secret generic logjedi-llm-openai --from-literal=LLM_API_KEY=sk-...
-  existingSecret: "logjedi-llm-openai"
+  # LLM provider: mock | openai | openai_compatible | bedrock | gemini
+  # Default mock needs no API key. For openai/gemini set existingSecret or createSecret.
+  provider: mock
+  # Use existing secret for API key (e.g. logjedi-llm-openai).
+  # Create with: kubectl create secret generic logjedi-llm-openai --from-literal=LLM_API_KEY=sk-...
+  existingSecret: ""
   existingSecretKey: LLM_API_KEY
-  # If createSecret true, create a secret from apiKey (for dev only; use existingSecret in prod)
+  # If createSecret true, create a secret from apiKey (dev only; prefer existingSecret in prod)
   createSecret: false
   apiKey: ""
+  # Browser console CORS (empty = disabled)
+  corsAllowOrigins: "http://localhost:5173,http://127.0.0.1:5173"
+  # Kind/containerd often needs Unconfined for Python threads (OpenAI/httpx). Prefer RuntimeDefault on hardened clusters.
+  seccompProfile: Unconfined
+
+# NetworkPolicy: restrict ingress to the LLM service to the operator only
+networkPolicy:
+  enabled: true
 
 # In-cluster URL for operator -> LLM (default uses release namespace)
 llmServiceUrl: ""  # default in template: http://llm-service.{{ .Release.Namespace }}.svc.cluster.local:8000

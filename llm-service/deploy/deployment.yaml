@@ -31,24 +31,61 @@ spec:
       labels:
         app: llm-service
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        # Unconfined: RuntimeDefault + Python 3.14/httpx/Strands cannot create threads
+        # on some Kind/containerd setups ("can't start new thread"), which breaks OpenAI.
+        # Prefer RuntimeDefault under a real cluster / hardened runtime that allows clone.
+        seccompProfile:
+          type: Unconfined
       containers:
         - name: llm-service
           image: logjedi-llm-service:latest
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           ports:
             - containerPort: 8000
           resources:
             requests:
-              memory: "128Mi"
+              memory: "256Mi"
               cpu: "100m"
             limits:
-              memory: "512Mi"
+              memory: "1Gi"
               cpu: "1000m"
+          volumeMounts:
+            # readOnlyRootFilesystem: python/uvicorn need a writable /tmp
+            - name: tmp
+              mountPath: /tmp
           env:
+            # Writable home for libraries that touch caches under readOnlyRootFilesystem.
+            - name: HOME
+              value: "/tmp"
+            - name: XDG_CACHE_HOME
+              value: "/tmp"
+            # Default to mock for local Kind/minikube. Override to openai/bedrock/gemini in real clusters.
             - name: LLM_PROVIDER
-              value: "openai"
+              value: "mock"
             - name: LLM_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: logjedi-llm-openai
                   key: LLM_API_KEY
+                  optional: true
+            # Allow the local Vue console (Vite) to call /analyses after port-forward.
+            - name: CORS_ALLOW_ORIGINS
+              value: "http://localhost:5173,http://127.0.0.1:5173"
+            # Must match the operator's LLM_SERVICE_AUTH_HEADER (same Secret; see operator/config/deploy/secret.yaml)
+            - name: LLM_SERVICE_AUTH_HEADER
+              valueFrom:
+                secretKeyRef:
+                  name: logjedi-operator-secrets
+                  key: LLM_SERVICE_AUTH_HEADER
+                  optional: true
+      volumes:
+        - name: tmp
+          emptyDir: {}

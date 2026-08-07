@@ -16,9 +16,9 @@
 
 **May the logs be with you.** Your AI SRE Jedi that reads failures, writes fixes.
 
-An AI-native Kubernetes sidekick that watches your pods, reads the logs, and turns failures into clear fixes—before they become outages. A production-ready operator that detects failed workloads, collects logs and events, and talks to a Python FastAPI + Strands LLM service for analysis and optional remediation (Slack/Teams notification, auto or manual apply).
+An AI-native Kubernetes sidekick that watches failed workloads, collects logs and events, and turns them into clear root-cause analysis (and optional patches) via a FastAPI + Strands LLM service.
 
-**Current features:** Multi-LLM support (mock, OpenAI, Bedrock, Gemini) with `.env` loading; health/ready and OpenAPI; per-resource cooldown and dry-run before apply; log and namespace filters; operator–LLM auth; audit logging; secret redaction; resource limits; runbook and ADRs. See [ROADMAP.md](ROADMAP.md) for the full list and planned work.
+**Current features:** Watches Pods, Deployments, Jobs, StatefulSets, DaemonSets, and CronJobs; multi-LLM support (`mock`, `openai`, `openai_compatible`, `bedrock`, `gemini`); Slack / Teams / PagerDuty / Opsgenie notifications; manual (default) or guarded auto-apply; secret redaction and log scrubbing; Prometheus metrics; NetworkPolicy + hardened pods; Helm chart. See [ROADMAP.md](ROADMAP.md) for planned work. Companion UI (landing + live console): [k8s.LogJedi.ui](https://github.com/adefemi171/k8s.LogJedi.ui).
 
 ## Table of contents
 
@@ -36,282 +36,274 @@ An AI-native Kubernetes sidekick that watches your pods, reads the logs, and tur
 
 ## Architecture
 
-- **Operator (Go):** controller-runtime; watches Pods, Deployments, Jobs; on failure collects Events + recent pod logs (+ optional historical logs via pluggable backend); redacts secrets; POSTs to LLM service; applies patch (auto) or notifies (manual).
-- **LLM service (Python):** FastAPI `POST /analyze`; Strands agent with structured output; mock or config-driven LLM provider.
+- **Operator (Go):** controller-runtime; watches Pods, Deployments, Jobs, StatefulSets, DaemonSets, CronJobs; on failure collects Events + recent/previous logs (+ optional historical logs); redacts secrets; POSTs to LLM service; applies patch (`auto`) or notifies (`manual`).
+- **LLM service (Python):** FastAPI `POST /analyze`; Strands agent with structured output; provider from env (`mock` by default in raw manifests).
 - **Log backend:** Pluggable (in-cluster K8s API or HTTP/Loki-style).
-- **Notifications:** Slack and Microsoft Teams webhooks for manual review.
+- **Notifications:** Slack, Microsoft Teams, PagerDuty, Opsgenie (via Secret).
+- **Console (optional):** Vue UI at `/console` that reads `GET /analyses` and `GET /reports` after port-forward.
 
 ## Quickstart with kind/minikube
 
-### 1. Start a local cluster
+### One-command (kind)
 
-**kind:**
 ```bash
-kind create cluster --name logjedi
-kubectl cluster-info --context kind-logjedi
+make dev-full
 ```
 
-**minikube:**
+Creates Kind cluster `logjedi` if needed, builds/loads images, deploys LLM + operator (mock LLM), waits for readiness, and applies the failing sample.
+
+### Manual steps
+
+**1. Start a cluster**
+
 ```bash
+# kind
+kind create cluster --name logjedi
+kubectl cluster-info --context kind-logjedi
+
+# or minikube
 minikube start
 kubectl config use-context minikube
 ```
 
-### 2. Build and load images (if using kind)
+**2. Build and load images**
 
 ```bash
 make docker-build
-# For kind, load images into the cluster:
 kind load docker-image logjedi-llm-service:latest --name logjedi
 kind load docker-image logjedi-operator:latest --name logjedi
 ```
 
-For minikube, you can use the same images with `eval $(minikube docker-env)` before `make docker-build`, or use a registry.
+For minikube: `eval $(minikube docker-env)` before `make docker-build`, or push to a registry.
 
-### 3. Deploy the LLM service first
+**3. Deploy LLM service, then operator**
 
 ```bash
 kubectl apply -f llm-service/deploy/
-```
-
-Wait until the LLM service pod is ready:
-```bash
-kubectl -n logjedi get pods -l app=llm-service
-```
-
-### 4. Deploy the operator
-
-```bash
 kubectl apply -f operator/config/deploy/
-# This applies: namespace, ServiceAccount, ConfigMap, RBAC, Deployment
+kubectl -n logjedi get pods
 ```
 
-Check the operator is running:
-```bash
-kubectl -n logjedi get pods -l app=logjedi-operator
-kubectl -n logjedi logs -l app=logjedi-operator -f
-```
+Raw manifests default to **`LLM_PROVIDER=mock`** (no API key required) and **`APPLY_MODE=manual`**.
 
-### 5. Create a sample failing deployment
+**4. Trigger a sample failure**
 
 ```bash
 kubectl apply -f operator/config/samples/failing-deployment.yaml
 ```
 
-This creates a Deployment in `default` with an invalid image (`example.com/nonexistent:latest`), which will trigger `ImagePullBackOff` or `ErrImagePull`.
+**5. Inspect results**
 
-### 6. Expected flow
+```bash
+kubectl -n logjedi logs -l app=logjedi-operator -f
+kubectl -n logjedi port-forward svc/llm-service 8000:8000
+# then: curl http://127.0.0.1:8000/analyses
+# or open the Vue console (see companion UI repo) at http://localhost:5173/console
+```
 
-1. The operator watches Pods/Deployments/Jobs. When it sees the failing deployment (or its pods), it:
-   - Collects Kubernetes Events for that resource
-   - Fetches recent pod logs from the API
-   - Optionally fetches historical logs from the configured log backend
-   - Redacts secrets from the spec and POSTs to `http://llm-service.logjedi.svc.cluster.local:8000/analyze`
+### Expected flow
 
-2. The LLM service returns a JSON response with `summary`, `root_cause`, `recommendation`, and optionally an `action` (e.g. `k8s_patch`).
-
-3. **If `APPLY_MODE=manual`** (default): the operator sends the summary and proposed patch to Slack/Teams (if webhooks are configured) and logs a suggested `kubectl patch` command. It does not apply the patch.
-
-4. **If `APPLY_MODE=auto`**: the operator applies the patch to the Deployment/Job/Pod (with scope validation and allowed-field filtering).
-
-To test without Slack/Teams, leave `SLACK_WEBHOOK_URL` and `TEAMS_WEBHOOK_URL` unset; the operator will still log the suggested patch command.
+1. Operator detects failure → collects Events + logs → redacts → `POST /analyze`.
+2. LLM returns `summary`, `root_cause`, `recommendation`, optional `action` (`k8s_patch`), and `analysis_id`.
+3. **`APPLY_MODE=manual` (default):** notify Slack/Teams/PagerDuty/Opsgenie if configured; log a suggested `kubectl patch`. Does **not** apply.
+4. **`APPLY_MODE=auto`:** apply filtered strategic-merge patch when policy allows (`AUTO_APPLY_NAMESPACES`, image allowlist, etc.).
 
 ## Testing and validation (full flow)
 
-Use this to get the application running and confirm the LLM analysis and (optional) auto-apply work end-to-end.
-
 ### 1. Cluster and images
 
-- Start a cluster (e.g. `kind create cluster --name logjedi` or `minikube start`).
-- Build and load images:
-  - `make docker-build`
-  - kind: `kind load docker-image logjedi-llm-service:latest --name logjedi` and same for `logjedi-operator:latest`.
-  - minikube: `eval $(minikube docker-env)` then `make docker-build`.
+- `make dev-full`, or kind/minikube + `make docker-build` + image load as above.
+- E2E script: `./scripts/e2e-kind.sh` (expects components already buildable/deployable; polls operator logs and `/analyses`).
 
-### 2. Deploy LLM service
+### 2. Mock vs OpenAI
 
-```bash
-kubectl apply -f llm-service/deploy/
-kubectl -n logjedi get pods -l app=llm-service   # wait until Ready
-```
+**Mock (default):** no Secret needed.
 
-For a real LLM (e.g. OpenAI), create a Secret and point the deployment at it:
+**OpenAI in-cluster:**
 
 ```bash
-kubectl -n logjedi create secret generic logjedi-llm-openai --from-literal=LLM_API_KEY=sk-your-key
+kubectl -n logjedi create secret generic logjedi-llm-openai \
+  --from-literal=LLM_API_KEY="$LLM_API_KEY"
+
+kubectl -n logjedi set env deploy/llm-service LLM_PROVIDER=openai OPENAI_MODEL_ID=gpt-4o
+kubectl -n logjedi set env deploy/llm-service --from=secret/logjedi-llm-openai
+# Or patch env so LLM_API_KEY uses secretKeyRef (see llm-service/deploy/README.md)
+kubectl -n logjedi rollout restart deploy/llm-service
 ```
 
-The LLM service deployment in `llm-service/deploy/deployment.yaml` already uses `LLM_PROVIDER=openai` and `valueFrom.secretKeyRef` for `LLM_API_KEY`. If you use mock, you can leave the secret missing and set `LLM_PROVIDER=mock` in the deployment env.
+The Deployment already references Secret `logjedi-llm-openai` as **optional** for `LLM_API_KEY`. Set `LLM_PROVIDER=openai` when the Secret exists.
 
-### 3. Deploy operator and config
+**Local LLM process (outside cluster):**
 
 ```bash
-kubectl apply -f operator/config/deploy/
+cd llm-service
+cp .env.example .env   # set LLM_PROVIDER=openai and LLM_API_KEY
+uv sync && uv run uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-This applies namespace, ServiceAccount, ConfigMap, RBAC, and operator Deployment. Check the operator ConfigMap (`operator/config/deploy/configmap.yaml`): set `APPLY_MODE=auto` and `AUTO_APPLY_NAMESPACES: "default"` so auto-apply only runs in `default` (not in `logjedi`).
+Point the operator’s `LLM_SERVICE_URL` at a reachable URL (tunnel / local operator).
 
-Verify:
+### 3. Operator config notes
 
-```bash
-kubectl -n logjedi get pods -l app=logjedi-operator
-kubectl -n logjedi logs -l app=logjedi-operator -f
-```
+- `APPLY_MODE` defaults to `manual`. For auto-apply tests, set ConfigMap `APPLY_MODE=auto` and keep `AUTO_APPLY_NAMESPACES=default` so `logjedi` itself is never patched.
+- Default `EXCLUDE_NAMESPACES` skips `logjedi`, `kube-system`, `local-path-storage`, and `observability` to avoid analyzing control-plane / demo infra.
 
-### 4. Trigger a failure and watch the flow
-
-Create a failing deployment in `default` (e.g. invalid image):
-
-```bash
-kubectl apply -f operator/config/samples/failing-deployment.yaml
-```
-
-- In operator logs you should see: the operator detecting the failure, calling the LLM, and either "LLM analysis received" and (if auto) "audit: applied patch" or a suggested `kubectl patch` command.
-- Check pods in `default`: after auto-apply the deployment may be patched to a pullable image (e.g. `nginx:latest`) and pods can become Ready.
-
-### 5. Hit the LLM service from your machine
-
-Port-forward and call the APIs:
+### 4. Port-forward and APIs
 
 ```bash
 kubectl -n logjedi port-forward svc/llm-service 8000:8000
 ```
 
-Then:
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /health`, `GET /ready` | Liveness / readiness (no auth) |
+| `GET /analyses` | Recent analyses (newest first) |
+| `GET /reports` | Step-by-step audit trail |
+| `GET /openapi.json` | OpenAPI schema |
+| `POST /analyze` | Analyze a workload (used by the operator) |
 
-- **Health:** `curl http://localhost:8000/health` and `curl http://localhost:8000/ready`
-- **Analyses (error/summary from LLM):** open http://localhost:8000/analyses or `curl http://localhost:8000/analyses`
-- **Reports (log of every LLM step):** open http://localhost:8000/reports or `curl http://localhost:8000/reports`
-- **OpenAPI:** http://localhost:8000/openapi.json
+Metrics (operator): Service `logjedi-operator-metrics` on `:8080/metrics` (`logjedi_analyze_requests_total`, etc.).
 
-After at least one analyze call (from the operator), `/analyses` shows the analysis results; `/reports` shows the same incidents as a step-by-step log (LLM steps plus "Operator applied patch" when the operator has applied the fix).
+### 5. Live console (optional)
 
-### 6. Optional: Helm install
+From the UI repo / `k8s_LogJediUI`:
 
-Instead of raw manifests, you can install with Helm for parameterized config (namespace, apply mode, log backend, auto-apply namespaces, etc.). See [Helm chart](#helm-chart) below.
+```bash
+npm install && npm run dev
+# http://localhost:5173/console  (proxies /api → :8000)
+```
+
+Requires LLM `CORS_ALLOW_ORIGINS` to include the Vite origin (set in `llm-service/deploy/deployment.yaml` for local console).
 
 ## Config options
 
+### Operator (ConfigMap `logjedi-operator-config` + Secret `logjedi-operator-secrets`)
+
+| Variable | Description | Default (raw manifests) |
+|----------|-------------|-------------------------|
+| `LLM_SERVICE_URL` | Base URL of the LLM service | set on Deployment to in-cluster URL |
+| `APPLY_MODE` | `auto` or `manual` | `manual` |
+| `LOG_BACKEND_TYPE` | `kubernetes`, `loki`, or `custom_http` | `kubernetes` |
+| `LOG_BACKEND_URL` | URL for HTTP/Loki backend | - |
+| `LOG_TAIL_LINES` | Recent pod log lines to fetch | `100` |
+| `ANALYZE_COOLDOWN_MINUTES` | Minutes before re-analyzing same resource | `15` |
+| `DRY_RUN_BEFORE_APPLY` | Server-side dry-run before apply | `false` |
+| `MAX_RECENT_LOG_LINES` / `MAX_HISTORICAL_LOG_LINES` | Caps sent to LLM (`0` = no cap) | `500` / `500` |
+| `INCLUDE_NODE_EVENTS` | Include node conditions + events | `false` |
+| `MAX_NODE_EVENTS` / `MAX_NODE_CONTEXT_NODES` | Caps for node context | `25` / `3` |
+| `WATCH_NAMESPACES` | Comma-separated watch list (empty = all) | - |
+| `EXCLUDE_NAMESPACES` | Comma-separated exclude list | `logjedi,kube-system,local-path-storage,observability` |
+| `AUTO_APPLY_NAMESPACES` | When auto, only apply in these namespaces | `default` |
+| `WATCH_LABELS` / `EXCLUDE_LABELS` | Comma-separated `key=value` filters | - |
+| `ALLOWED_IMAGE_REGISTRIES` | Allowed image prefixes in auto patches (empty = any) | - |
+| `MAX_ANALYZES_PER_HOUR` | Cap analyze calls per hour (`0` = unlimited) | `0` |
+| `VERIFY_AFTER_APPLY` / `VERIFY_TIMEOUT` | Revert failed auto-apply after timeout | `false` / `5m` |
+| `MAX_REPLICA_DELTA` | Max replica delta in one patch (`0` = off) | `0` |
+| `FORBIDDEN_PATCH_ENV_NAMES` | Env names forbidden in patches | - |
+| `SLACK_WEBHOOK_URL` / `TEAMS_WEBHOOK_URL` | Webhooks (**Secret**) | - |
+| `LLM_SERVICE_AUTH_HEADER` | Operator→LLM `Authorization` value (**Secret**) | - |
+| `LOG_BACKEND_AUTH_HEADER` | Log backend auth (**Secret**) | - |
+| `PAGERDUTY_ROUTING_KEY` / `OPSGENIE_API_KEY` | Paging (**Secret**) | - |
+
+Non-sensitive settings: ConfigMap. Sensitive values: Secret `logjedi-operator-secrets` (optional `envFrom` on the operator Deployment).
+
+### LLM service (Deployment env / `llm-service/.env`)
+
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `LLM_SERVICE_URL` | Base URL of the LLM service | `http://llm-service:8000` (in-cluster: `http://llm-service.logjedi.svc.cluster.local:8000`) |
-| `LOG_BACKEND_TYPE` | `kubernetes`, `loki`, or `custom_http` | `kubernetes` |
-| `LOG_BACKEND_URL` | URL for HTTP log backend (for Loki/custom_http) | - |
-| `APPLY_MODE` | `auto` or `manual` | `manual` |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL | - |
-| `TEAMS_WEBHOOK_URL` | Microsoft Teams incoming webhook URL | - |
-| `LOG_TAIL_LINES` | Number of recent pod log lines to fetch | 100 |
-| `LLM_PROVIDER` (llm-service) | `mock`, `openai`, `bedrock`, or `gemini` | `mock` |
-| `LLM_API_KEY` (llm-service) | API key (OpenAI, Gemini AI Studio) | - |
-| `ANALYZE_COOLDOWN_MINUTES` (operator) | Minutes before re-analyzing same resource | 15 |
-| `DRY_RUN_BEFORE_APPLY` (operator) | If true, server-side dry-run before applying patch | false |
-| `MAX_RECENT_LOG_LINES` (operator) | Cap recent_logs sent to LLM (0 = no cap) | 0 |
-| `MAX_HISTORICAL_LOG_LINES` (operator) | Cap historical_logs (0 = no cap) | 0 |
-| `INCLUDE_NODE_EVENTS` (operator) | If true, include node conditions + node events (for scheduled pods) in the LLM request | false |
-| `MAX_NODE_EVENTS` (operator) | Cap node events per node (0 = no cap) | 25 |
-| `MAX_NODE_CONTEXT_NODES` (operator) | Max unique nodes to include in one request (0 = no cap) | 3 |
-| `WATCH_NAMESPACES` (operator) | Comma-separated namespaces to watch (empty = all) | - |
-| `EXCLUDE_NAMESPACES` (operator) | Comma-separated namespaces to exclude | - |
-| `AUTO_APPLY_NAMESPACES` (operator) | When auto, only apply in these namespaces (empty = all) | - |
-| `LLM_SERVICE_AUTH_HEADER` (operator) | Optional Authorization header for operator→LLM (e.g. Bearer token) | - |
+| `LLM_PROVIDER` | `mock`, `openai`, `openai_compatible`, `bedrock`, `gemini` | `mock` (raw manifests) |
+| `LLM_API_KEY` | OpenAI / Gemini AI Studio key | - (optional Secret `logjedi-llm-openai`) |
+| `OPENAI_MODEL_ID` | Model id when using OpenAI-compatible APIs | `gpt-4o` |
+| `OPENAI_BASE_URL` | Base URL for Azure / Ollama / vLLM / LM Studio | - |
+| `AWS_REGION` / `BEDROCK_MODEL_ID` | Bedrock | `us-west-2` / Claude Sonnet default in code |
+| `GEMINI_MODEL_ID` | Gemini model | `gemini-2.0-flash` |
+| `LLM_SERVICE_AUTH_HEADER` | Expected `Authorization` (protects all but health/ready) | - |
+| `CORS_ALLOW_ORIGINS` | Comma-separated browser origins, or `*` | local Vite origins in raw deploy |
+| `MAX_REQUEST_BODY_BYTES` | Reject oversized bodies (413) | `5000000` |
+| `LLM_TIMEOUT_SECONDS` | Per-attempt LLM timeout (retried once) | `60` |
+| `SYSTEM_PROMPT_PATH` | Override system prompt file | - |
+| `DEDUP_WINDOW_SECONDS` | Cache identical failure signatures | `300` |
+| `SKIP_KNOWN_SIGNATURES` | Comma-separated reasons to skip LLM | - |
+| `COST_PER_1K_TOKENS` | For `usage.estimated_cost_usd` | `0` |
+| `HOST` / `PORT` | Bind address | `0.0.0.0` / `8000` |
 
-ConfigMap `logjedi-operator-config` in namespace `logjedi` can override these for the operator; set env vars on the LLM service deployment for the Python service.
+Copy `llm-service/.env.example` → `llm-service/.env` for local runs. In-cluster, set env on the Deployment (and Secrets for keys). Do **not** rely on a repo-root `.env` inside the image (removed for supply-chain safety).
 
-### LLM service: .env and providers
+**Providers:**
 
-The LLM service loads `.env` from `llm-service/.env` first, then from the **repo root `.env`**, so you can keep a single root `.env` with e.g. `LLM_PROVIDER=openai` and `LLM_API_KEY=sk-...` for local dev. For in-cluster, set env (or mount a Secret) on the LLM service Deployment. Copy `llm-service/.env.example` to `llm-service/.env` or add to root `.env`:
-
-- **mock** (default): no real LLM; returns a fixed analysis. No key required.
-- **openai**: set `LLM_PROVIDER=openai` and `LLM_API_KEY=sk-...` in root `.env` or `llm-service/.env`. Optional: `OPENAI_MODEL_ID` (default `gpt-4o`). Install optional deps: `pip install 'strands-agents[openai]'` (or add to pyproject and run `uv sync`). Then run the LLM service (see below).
-- **bedrock**: set `LLM_PROVIDER=bedrock`, `AWS_REGION`, and optionally `BEDROCK_MODEL_ID`. Uses AWS credentials from env or IAM role (e.g. on EKS). Bedrock is included in the base Strands package.
-- **gemini**: set `LLM_PROVIDER=gemini`, and either `LLM_API_KEY` (AI Studio) or `GOOGLE_APPLICATION_CREDENTIALS` (Vertex). Optionally `GEMINI_MODEL_ID` (default `gemini-2.0-flash`). Install: `pip install 'strands-agents[gemini]'`.
-
-**Running the LLM service with your OpenAI key:** With `LLM_PROVIDER=openai` and `LLM_API_KEY=sk-...` in your root `.env`, run the service so the operator can call it. **In-cluster:** Deploy the LLM service (`kubectl apply -f llm-service/deploy/`), then create a Secret with your key and set the Deployment to use it (e.g. `envFrom` or `env` with `valueFrom.secretKeyRef`), and set `LLM_PROVIDER=openai` in the Deployment env. **Local:** From repo root, `cd llm-service && uv sync && uv run uvicorn main:app --host 0.0.0.0 --port 8000`; the operator in the cluster must be able to reach this (e.g. use a tunnel or run the operator locally pointing at your host).
+- **mock** — fixed analysis; no key; mock does not suggest patches for unsafe auto-apply demos.
+- **openai** — `LLM_API_KEY`; optional `OPENAI_MODEL_ID`, `OPENAI_BASE_URL`.
+- **openai_compatible** — requires `OPENAI_BASE_URL` (e.g. `http://localhost:11434/v1`); `LLM_API_KEY` often any string.
+- **bedrock** — AWS credentials / IRSA; `AWS_REGION`, optional `BEDROCK_MODEL_ID`.
+- **gemini** — `LLM_API_KEY` (AI Studio) or `GOOGLE_APPLICATION_CREDENTIALS` (Vertex); optional `GEMINI_MODEL_ID`. Extra: `pip install 'strands-agents[gemini]'` / uv equivalent.
 
 ## Runbook
 
-See [RUNBOOK.md](RUNBOOK.md) for troubleshooting: operator not reconciling, LLM returns no action, Slack/Teams not receiving messages, LLM service unreachable, patch apply failures.
+See [RUNBOOK.md](RUNBOOK.md) for troubleshooting: operator not reconciling, LLM returns no action, notifications, unreachable LLM, patch apply failures, empty `/analyses`, Kind thread/seccomp issues.
 
 ## Architecture decisions
 
-See [docs/adr/](docs/adr/) for architecture decision records (e.g. operator/LLM split, strategic merge patch).
+See [docs/adr/](docs/adr/).
 
 ## Helm chart
 
-A Helm chart under `charts/logjedi/` installs the operator and LLM service with one release. You can override namespace, apply mode, log backend type, auto-apply namespaces, and other options without editing YAML.
-
-**Install (create namespace if needed):**
 ```bash
 helm install logjedi ./charts/logjedi -n logjedi --create-namespace
 ```
 
-**Override values (examples):**
+**Examples:**
+
 ```bash
-# Install into a custom namespace with auto-apply only in default
-helm install logjedi ./charts/logjedi -n my-ns --create-namespace \
+# Auto-apply only in default
+helm install logjedi ./charts/logjedi -n logjedi --create-namespace \
   --set operatorConfig.applyMode=auto \
   --set operatorConfig.autoApplyNamespaces=default
 
-# Use Loki log backend and manual apply
+# OpenAI (create Secret first, or use createSecret for dev only)
+kubectl -n logjedi create secret generic logjedi-llm-openai \
+  --from-literal=LLM_API_KEY="$LLM_API_KEY"
 helm install logjedi ./charts/logjedi -n logjedi --create-namespace \
-  --set operatorConfig.logBackendType=loki \
-  --set operatorConfig.logBackendURL=https://loki.example.com/query \
-  --set operatorConfig.applyMode=manual
-
-# LLM service: use existing secret or create from value (dev only)
-helm install logjedi ./charts/logjedi -n logjedi --create-namespace \
+  --set llmService.provider=openai \
   --set llmService.existingSecret=logjedi-llm-openai
-# Or create secret from chart: --set llmService.createSecret=true --set llmService.apiKey=sk-...
 ```
 
-**Key values (see `charts/logjedi/values.yaml`):**
+**Key values** (see `charts/logjedi/values.yaml`):
+
 | Value | Description | Default |
 |-------|-------------|---------|
-| `namespace` | Namespace name (used when installing with `-n`) | `logjedi` |
-| `operatorConfig.applyMode` | `auto` or `manual` | `auto` |
-| `operatorConfig.logBackendType` | `kubernetes`, `loki`, or `custom_http` | `kubernetes` |
-| `operatorConfig.autoApplyNamespaces` | Comma-separated namespaces for auto-apply (empty = all) | `default` |
-| `operatorConfig.watchNamespaces` | Comma-separated namespaces to watch (empty = all) | - |
-| `operatorConfig.excludeNamespaces` | Comma-separated namespaces to exclude | - |
-| `operatorConfig.analyzeCooldownMinutes` | Cooldown before re-analyzing same resource | `15` |
-| `operatorConfig.dryRunBeforeApply` | Server-side dry-run before applying patch | `false` |
-| `llmService.provider` | `mock`, `openai`, `bedrock`, or `gemini` | `openai` |
-| `llmService.existingSecret` | Secret name for LLM API key | `logjedi-llm-openai` |
-| `operator.image.repository`, `.tag` | Operator image | `logjedi-operator:latest` |
-| `llmService.image.repository`, `.tag` | LLM service image | `logjedi-llm-service:latest` |
-
-After install, create the API key secret if needed, then port-forward to the LLM service and open `/analyses` and `/reports` as in [Testing and validation](#testing-and-validation-full-flow).
+| `operatorConfig.applyMode` | `auto` or `manual` | `manual` |
+| `operatorConfig.autoApplyNamespaces` | Auto-apply scope | `default` |
+| `operatorConfig.excludeNamespaces` | Namespaces to skip | `logjedi,kube-system,local-path-storage,observability` |
+| `llmService.provider` | LLM provider | `mock` |
+| `llmService.existingSecret` | Secret for `LLM_API_KEY` | `""` (set when using openai/gemini) |
+| `operatorSecrets.*` | Webhooks / auth / paging keys | empty |
+| `networkPolicy.enabled` | Restrict LLM ingress | `true` |
+| `serviceMonitor.enabled` | Prometheus Operator scrape | `false` |
+| `rbac.namespaced` | Role vs ClusterRole | `false` |
 
 ## Repository layout
 
-- `operator/` – Go controller (controller-runtime), `controllers/`, `internal/` (logbackend, llmclient, notifier, redact, patch), `config/deploy/`, `config/samples/`.
-- `llm-service/` – FastAPI app, Pydantic models, Strands analyzer, `llm_client`, `routers/`, `services/`, Dockerfile, `deploy/`, `.env.example`.
-- `charts/logjedi/` – Helm chart for operator + LLM service with configurable values.
-- `docs/adr/` – Architecture decision records; `docs/requirements.md`, `docs/security.md`, `docs/api-contract.md`, `docs/release.md` – requirements, security, API contract, and release process.
-- [CONTRIBUTING.md](CONTRIBUTING.md) – How to contribute, run tests, and submit PRs; [SECURITY.md](SECURITY.md) – vulnerability reporting; [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) – community guidelines; [LICENSE](LICENSE) – Apache-2.0; [CHANGELOG.md](CHANGELOG.md) – version history.
-- `.github/workflows/` – CI (build + test on push/PR), build-and-push (GHCR), release, golangci-lint, semantic PR, and GitHub Pages; `.github/dependabot.yml` – dependency updates; `.github/PULL_REQUEST_TEMPLATE.md` – PR checklist.
-- [RUNBOOK.md](RUNBOOK.md) – Operational runbook; [ROADMAP.md](ROADMAP.md) – current state and roadmap.
+- `operator/` — Go controller, deploy manifests, samples, CLI (`make build-cli`).
+- `llm-service/` — FastAPI + Strands, tests, Dockerfile, deploy, `.env.example`, optional `loki_adapter/`.
+- `charts/logjedi/` — Helm chart.
+- `scripts/e2e-kind.sh` — Kind smoke E2E.
+- `docs/` — ADRs, API contract, security, requirements, release.
+- [RUNBOOK.md](RUNBOOK.md), [ROADMAP.md](ROADMAP.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md).
 
 ## Build and deploy
 
-- **Prerequisites:** Go 1.21+ for the operator. For the LLM service: **Python 3.14** and **[uv](https://docs.astral.sh/uv/)** (e.g. `brew install uv`). From `llm-service/`, run `uv sync` to install deps and `uv run uvicorn main:app --reload` for local dev.
-- `make build` – build operator binary and install llm-service Python deps via `uv sync`.
-- `make docker-build` – build both Docker images (`logjedi-operator:latest`, `logjedi-llm-service:latest`).
-- **GitHub Container Registry:** On push to `main`, the "Build and push images" workflow builds both images and pushes them to GHCR. Each image is tagged with a **date-time** (UTC, `YYYYMMDD-HHMMSS`) and `latest`. Pull with `docker pull ghcr.io/<owner>/logjedi-operator:<tag>` and `ghcr.io/<owner>/logjedi-llm-service:<tag>` (use the workflow run or Packages page for the exact tag).
-- `make deploy` – apply `operator/config/deploy/` and `llm-service/deploy/`.
-- `make test` – run operator tests (go vet, go test) and llm-service tests (pytest; use `uv sync --extra dev` in llm-service for test deps).
-- `make dev` – build and docker-build; prints instructions for cluster, deploy, and (for kind) loading images.
-- `make build-operator`, `make docker-build-operator`, `make deploy-operator` – operator only.
+- **Prerequisites:** Go (see `operator/go.mod`; Docker builds use the module’s Go version), **Python 3.14**, **[uv](https://docs.astral.sh/uv/)**, Docker, kubectl; Kind or minikube for local E2E.
+- `make build` / `make docker-build` / `make deploy` / `make test` / `make build-cli` / `make dev-full`.
+- GHCR: workflow on `main` pushes `logjedi-operator` and `logjedi-llm-service` with date-time + `latest` tags.
 
 ## LLM service API
 
-- **Health:** `GET /health` (liveness), `GET /ready` (readiness).
-- **Analyze:** `POST /analyze` – submit a failed workload; returns summary, root cause, recommendation, and optional patch action.
-- **Analyses:** `GET /analyses?limit=50` – returns the most recent analyses (error/summary the LLM produced). Newest first.
-- **Reports:** `GET /reports?limit=50` – step-by-step log of what the LLM and operator did: each report has a `steps` array (e.g. "Received request for Pod X (ErrImagePull)", "Root cause: ...", "Recommendation: ...", "Suggested patch: container 'app' image from example.com/nonexistent:latest → nginx:latest", and when the operator applies the patch, "Operator applied patch to Pod X in namespace default"). Use for a full audit trail.
-- **Report outcome (operator callback):** `POST /report-outcome` – the operator calls this after applying a patch so the report can append an "Operator applied" step. Body: `{"resource_kind","resource_name","namespace","outcome":"applied"}`.
-- **OpenAPI:** `GET /openapi.json` (FastAPI-generated schema for all routes).
+- **Auth:** when `LLM_SERVICE_AUTH_HEADER` is set, every route except `/health` and `/ready` requires an exact `Authorization` match; interactive docs are disabled.
+- **Analyze:** `POST /analyze` → summary, root cause, recommendation, `analysis_id`, optional patch, optional `usage`.
+- **Analyses / reports:** `GET /analyses`, `GET /reports` (in-memory; lost on pod restart).
+- **Report outcome:** `POST /report-outcome` — operator callback after apply.
+- **OpenAPI:** `GET /openapi.json`.
 
 ## Log backend (HTTP / Loki)
 
-When `LOG_BACKEND_TYPE` is `loki` or `custom_http` and `LOG_BACKEND_URL` is set, the operator GETs the URL with query params `namespace`, `pod`, and `since_minutes` to fetch historical log lines. The endpoint should return either a JSON array of strings or plain text (one line per line). For Loki, you can run a small adapter that translates these params into a Loki query and returns lines.
+When `LOG_BACKEND_TYPE` is `loki` or `custom_http` and `LOG_BACKEND_URL` is set, the operator GETs that URL with `namespace`, `pod`, and `since_minutes`. Response: JSON string array or plain text lines. See `llm-service/loki_adapter/` for a small Loki translator.
